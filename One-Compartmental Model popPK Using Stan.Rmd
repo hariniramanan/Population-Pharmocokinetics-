@@ -1,0 +1,297 @@
+---
+title: "One-Compartmental Model popPK Using Stan in R"
+output: html_notebook
+---
+
+
+```{r}
+install.packages("cmdstanr", repos = c('https://stan-dev.r-universe.dev', getOption("repos")))
+```
+
+Install required libraries 
+```{r}
+library(cmdstanr)
+library(posterior)
+library(bayesplot)
+```
+
+This R code is the driver script. It tells R to load Stan, read your .stan model, give it data, run inference, and print estimated parameters. The model iteratively fits the given model,  c_obs ~ normal(dose / vol_d_true * exp(-k * t_obs), sigma), inputted from bolus.stan file, to find k, Vd, and sigma.
+
+```{r}
+
+library(cmdstanr)
+
+model <- cmdstan_model("bolus.stan")
+
+#data creation containing guessed volume of distribution, 6 observed time points, 6 observed concentration values. 
+
+bolus_data <- list(
+  dose = 50,
+  vol_d = 5.5,
+  n_obs = 6,
+  t_obs = c(0.1, 0.5, 1.0, 1.5, 2.0, 3.0),
+  c_obs = c(8.4, 3.1, 1.9, 0.6, 0.2, 0.02)
+)
+
+#
+
+fit <- model$sample(
+  data = bolus_data,
+  seed = 123,
+  chains = 4,
+  parallel_chains = 4,
+  refresh = 500
+)
+
+fit$summary()
+
+```
+
+Lets visualize the observed data by organizing relevent variables into dataframes and make a scatterplot.
+```{r}
+library(ggplot2)
+df <- data.frame(
+  time = bolus_data$t_obs,
+  conc = bolus_data$c_obs
+)
+ggplot(df, aes(time, conc)) + 
+  geom_point(size = 2) + 
+  labs(x = "time", y = "concentration")
+```
+its found that k=2.08, with standard deviation of mean 0.541. Stan outputs many plausible answers.Each row is one possible set of parameters. $draws() pulls out posterior samples, or the distribution of plausible values. Given this data, we can then plot it.
+
+
+```{r}
+bolus_samples <- fit$draws(format = "draws_df")
+bolus_samples
+```
+This data only fits a very simple model of observed time vs concentration, but its more realistic to work with predicted concentrations at a range of times. I create a new .stan file containing n_fit, t_fit and generated quantities function to generate c_fit from estimated paramters, so c_fit is from a predicted concentration curve.
+
+```{r}
+mcmc_hist(fit$draws("k"))
+```
+
+
+```{r}
+t_fit <- seq(0, 3, 0.05)
+bolus2_data <- list(
+  n_obs = 6,
+  n_fit = length(t_fit),
+  dose = 50,
+  vol_d = 5.5,
+  t_obs = c(0.1, 0.5, 1.0, 1.5, 2.0, 3.0),
+  c_obs = c(8.4, 3.1, 1.9, 0.6, 0.2, 0.02),
+  t_fit = t_fit
+)
+```
+
+
+
+```{r}
+bolus2 <- cmdstan_model("bolus2.stan")
+bolus2_fitted <- bolus2$sample(
+  data = bolus2_data, 
+  seed = 123, 
+  chains = 4,
+  refresh = 1000
+)
+```
+Now the process looks like:
+1. Calling for Stan which produces posterior samples for V, K, sigma, 
+2. The generated quantities have no unknowns. Since Stan already knows k an Vd from one posterior draw, it computes predicted concentration at every time in t_fit. 
+
+So if k=2.7, plug it into ODE equation, predict concentration curve,
+
+```{r}
+bolus2_generated <- bolus2$generate_quantities(
+  fitted_params = bolus2_fitted,
+  data = bolus2_data,
+  seed = 666
+)
+```
+
+
+```{r}
+bolus2_summary <- bolus2_generated$summary()
+bolus2_summary
+```
+
+
+
+```{r}
+bolus2_summary$time <- bolus2_data$t_fit
+bolus2_summary
+```
+Now we can plot this:
+
+```{r}
+df <- data.frame(
+  t_obs = bolus2_data$t_obs, 
+  c_obs = bolus2_data$c_obs
+)
+ggplot(bolus2_summary) + 
+  geom_ribbon(aes(time, ymin = q5, ymax = q95), fill = "grey70") +
+  geom_line(aes(time, mean)) + 
+  geom_point(aes(t_obs, c_obs), data = df, size = 2) + 
+  labs(x = "time", y = "concentration")
+```
+The solid line gives our best point estimate of the true concentration-time curve, and the shaded region shows a 90% credible interval that expresses our uncertainty about what part of the space the true curve might actually occupy.
+
+This is done by assuming the body can clear a constant amount of drug in a given time, and this does make sense if we consider the kidneys working at a fixed rate. 
+```{r}
+library(deSolve)
+library(ggplot2)
+
+# differential equation for MM kinetics: it returns a list because
+# that's what ode() expects to receive when it calls this function
+mmk <- function(t, y, parms) {
+  dydt <- - y * parms["vm"] / (parms["km"] + y) 
+  return(list(dydt))
+}
+
+# parameters
+dose <- 120 # (in milligrams)
+circulation_vol <- 5.5  # (in litres)
+max_elimination <- 8 
+halving_point <- 4
+times <- seq(0, 8, .05) # (in hours)
+
+# use the desolve package
+out <- ode(
+  y = c("conc" = dose/circulation_vol),
+  times = times,
+  func = mmk,
+  parms = c(
+    "vm" = max_elimination, 
+    "km" = halving_point
+  )
+)
+
+# convert matrix to tibble and plot
+out <- as.data.frame(out)
+ggplot(out, aes(time, conc)) + 
+  geom_line() + 
+  labs(x = "time", y = "concentration")
+```
+
+
+```{r}
+times <- seq(.05, 8, .05)
+mmk_data <- list(
+  c0 = 21.8, 
+  t0 = 0, 
+  ts = times, 
+  vm = 8,
+  km = 4,
+  nt = length(times)
+)
+```
+For saturable elimination constants, we can use Michaelis-Menten kinetics, which has the equation: 
+
+dC/dt = -(Vmax × C)/(Km + C)
+
+Here, Vmax denotes maximum velocity of elimination, and the drug concentration cannot decrease faster than this rate. 
+
+Km is Michaelis constant, where when the drug concentration equalts elimination rate, dC(t)/dt is equal to Vmax/2
+
+The concentration decreases linearly over time when the drug concentration is very high, because C(t)/dt will be roughly constant and close to Vmax. 
+
+At low concentrations the concentration decreases exponentially over time, as (Vmax )/Km+C will behave as a constant, and dC(t)/dt will be proportional to concentration C(t)
+
+Passing this into Stan will look like:
+
+Writing a user-defined function called mmk() that takes arguments for the time, current state of the system (in our case concentration), and any other parameters (the maximum elimination rate and the Michaelis constant), and returns the derivatives.
+
+Call the ODE solver function, in this case ode_rk45(), passing it the user-defined function and other required quantities. 
+
+```{r}
+library(cmdstanr)
+
+mmk <- cmdstan_model("mmk.stan")
+```
+
+```{r}
+mmk_fitted <- mmk$sample(
+  data = mmk_data,
+  fixed_param = TRUE, 
+  chains = 1, 
+  iter_sampling = 1
+)
+```
+
+```{r}
+mmk_draws <- mmk_fitted$draws(format = "draws_df")
+mmk_draws <- mmk_draws |>
+  tidyr::pivot_longer(
+    cols = tidyr::starts_with("conc"), 
+    names_to = "variable", 
+    values_to = "conc"
+  ) |>
+  dplyr::mutate(time = mmk_data$ts)
+```
+
+```{r}
+mmk_draws
+```
+
+```{r}
+ggplot(mmk_draws, aes(time, conc)) + 
+  geom_line() +
+  labs(x = "time", y = "concentration")
+```
+
+```{r}
+t_obs <- 1:8
+c_obs <- c(14.8, 11.0, 4.5, 1.6, 0.2, 0.01, 0, 0)
+t_fit <- seq(.05, 8, .05)
+mmk_bolus_data <- list(
+  dose = 120,
+  vol_d = 5.5,
+  t0 = 0, 
+  c_obs = c_obs,
+  t_obs = t_obs,
+  t_fit = t_fit,
+  n_obs = length(t_obs),
+  n_fit = length(t_fit)
+)
+```
+
+```{r}
+df <- data.frame(
+  time = mmk_bolus_data$t_obs,
+  conc = mmk_bolus_data$c_obs
+)
+ggplot(df, aes(time, conc)) + 
+  geom_point(size = 2) + 
+  lims(x = c(0, 8), y = c(0, 25)) +
+  labs(x = "time", y = "concentration")
+```
+
+```{r}
+mmk <- cmdstan_model("mmk_bolus.stan")
+```
+
+```{r}
+mmk_bolus_fitted <- mmk_bolus$sample(
+  data = mmk_bolus_data, 
+  seed = 100, 
+  chains = 4,
+  parallel_chains = 2,  
+  refresh = 1000
+)
+```
+
+```{r}
+mmk_bolus_fitted$summary()
+```
+
+```{r}
+mmk_bolus_draws <- mmk_bolus_fitted$draws(format = "draws_df")
+ggplot(mmk_bolus_draws, aes(km, vm)) + 
+  geom_point(alpha = .5) + 
+  labs(
+    x = "Michaelis constant, km", 
+    y = "Maximum elimination rate, vm"
+  )
+```
+
